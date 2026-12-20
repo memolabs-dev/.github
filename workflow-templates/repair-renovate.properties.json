@@ -1,0 +1,6 @@
+{
+  "name": "Repair Renovate pull requests",
+  "description": "Runs the checks on each Renovate pull request; when they fail, Claude Code proposes a change on a separate machine, and the fix is pushed to the same branch only if the checks then pass. It never merges.",
+  "iconName": "octicon tools",
+  "categories": ["Automation"]
+}

@@ -1,0 +1,23 @@
+{
+  "$schema": "https://docs.renovatebot.com/renovate-schema.json",
+  "description": "Shared Renovate settings for Memo Labs repositories: extend with github>memolabs-dev/.github:renovate-base. Nothing merges on its own; a failing update is repaired by the Repair Renovate workflow, then reviewed by the owner.",
+  "extends": ["config:recommended", ":dependencyDashboard", "helpers:pinGitHubActionDigests"],
+  "timezone": "Europe/Paris",
+  "schedule": ["before 7am on monday"],
+  "labels": ["renovate"],
+  "prConcurrentLimit": 5,
+  "minimumReleaseAge": "3 days",
+  "automerge": false,
+  "packageRules": [
+    {
+      "description": "Major versions in their own pull requests (monorepo groups such as react and react-dom stay together), so that each repair stays small.",
+      "matchUpdateTypes": ["major"],
+      "labels": ["renovate", "major"]
+    },
+    {
+      "description": "All minor and patch updates in a single weekly pull request.",
+      "matchUpdateTypes": ["minor", "patch"],
+      "groupName": "non-major dependencies"
+    }
+  ]
+}

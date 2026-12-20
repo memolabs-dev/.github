@@ -11,6 +11,7 @@ Gouvernance GitHub de [memolabs-dev](https://github.com/memolabs-dev).
 
 ## Références
 
+- [Repair Renovate : contrôle des PR de Renovate et réparation par Claude Code](docs/repair-renovate.md)
 - [Engineering System v1 — Issues, STAR, agent queue, sécurité](docs/github-engineering-system.md)
 
 
