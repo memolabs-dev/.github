@@ -27,16 +27,20 @@ Flux déploie.
   (`[[IgnoredVulns]]`, `id`, `ignoreUntil`, `reason`).
 - Semgrep : `# nosemgrep: <règle>` sur la ligne, avec la raison en commentaire.
 
-## Secrets
+## Signature, sans clé chez GitHub
 
-Le job `sign` lit `COSIGN_PRIVATE_KEY`, `COSIGN_PASSWORD` et `COSIGN_PUBLIC_KEY`, secrets du dépôt
-(sur l'offre gratuite, un dépôt privé ne lit pas les secrets de l'organisation). Aucun autre job
-ne les reçoit, et `sign` n'exécute pas le code du dépôt.
+Le job `sign` n'a aucun secret. Il demande à GitHub un jeton OIDC et le présente au coffre de clés
+du lab (OpenBao, lab-infra `plateforme/ci/coffre.yaml`). Le coffre ne rend un jeton de 5 minutes, qui
+ne sait que signer avec la clé `memolabs-images`, que si le jeton GitHub prouve : organisation
+memolabs-dev, ce workflow pris sur main, push (ou lancement à la main) sur main. Une branche, une
+PR ou un workflow modifié n'obtient rien. La clé ne quitte jamais le coffre ; Kyverno vérifie sa
+clé publique. Chaque signature est écrite dans le journal d'audit du coffre.
 
-Une personne qui peut pousser une branche du dépôt peut quand même lire ces secrets, en modifiant
-le workflow dans sa PR : GitHub ne les retire qu'aux PR venant d'un fork, et l'offre gratuite n'a
-pas de secrets réservés à main dans un dépôt privé. C'est pourquoi chaque dépôt a sa propre paire
-de clés, créée par `/new-project` : sa clé ne fait admettre par le cluster que l'image de ce dépôt.
+Le dépôt n'a rien à poser : le fichier d'appel donne seulement `id-token: write`.
+
+Limite de l'offre gratuite : sans protection de branche sur un dépôt privé, une personne qui a
+l'écriture peut pousser sur main. La signature prouve « construit par la chaîne depuis main »,
+pas « relu ». D'où : l'écriture réservée à l'équipe, et les scans qui bloquent sur main aussi.
 
 ## Ce qui sort du runner
 

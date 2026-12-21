@@ -11,9 +11,10 @@
 #   cosign in a pod of its own. The lab cluster admits ghcr.io/memolabs-dev images only with this
 #   signature (Kyverno). lab-infra's Renovate follows the main tag and opens the deploy PR.
 #
-# The signing key only reaches the sign job, which runs on main after the image is pushed and
-# never runs the repository's code. Anyone who can push a branch can still read it by editing the
-# workflow in a pull request, hence one key per repository (docs/chaine.md).
+# No signing key exists on GitHub: the sign job presents its GitHub OIDC token to the lab's vault
+# (OpenBao, lab-infra plateforme/ci/coffre.yaml), which only grants a 5-minute, sign-only token
+# when the token proves organisation memolabs-dev, this workflow taken from main, and a push (or a
+# manual run) on main. A branch, a pull request or an edited workflow gets nothing.
 name: Delivery chain
 
 on:
@@ -27,12 +28,6 @@ on:
         description: Runner scale set
         type: string
         default: lab-vps-memolabs
-    # Only the sign job reads them, on main. Set on each repository by /new-project: on GitHub
-    # Free, organisation secrets are not readable by private repositories.
-    secrets:
-      COSIGN_PRIVATE_KEY: {required: false}
-      COSIGN_PASSWORD: {required: false}
-      COSIGN_PUBLIC_KEY: {required: false}
 
 permissions: {}
 
@@ -136,6 +131,24 @@ jobs:
           set -e
           if [ "$code" -eq 128 ]; then echo "No lockfile: nothing to scan."; exit 0; fi
           exit "$code"
+      - name: Secrets in the code (gitleaks)
+        working-directory: src
+        run: |
+          set -eu
+          wget -q -O /tmp/gitleaks.tgz https://github.com/gitleaks/gitleaks/releases/download/v8.30.1/gitleaks_8.30.1_linux_x64.tar.gz
+          echo "551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb  /tmp/gitleaks.tgz" | sha256sum -c -
+          tar -xzf /tmp/gitleaks.tgz -C /tmp gitleaks
+          # A false positive accepted on purpose goes in .gitleaksignore (its fingerprint).
+          /tmp/gitleaks dir --redact --no-banner .
+      - name: Workflows (zizmor)
+        working-directory: src
+        run: |
+          set -eu
+          if [ ! -d .github/workflows ]; then echo "No workflow."; exit 0; fi
+          wget -q -O /tmp/zizmor-1.33.1-py3-none-musllinux_1_2_x86_64.whl https://files.pythonhosted.org/packages/da/a7/de6527426732bf3bb701fdbddb31e124dec00b861b98a9f5d39d0c735c9a/zizmor-1.33.1-py3-none-musllinux_1_2_x86_64.whl
+          echo "05d49c0ba1ba20531b1abe24d839dac3a6d5600d81944547015195d7cfccf336  /tmp/zizmor-1.33.1-py3-none-musllinux_1_2_x86_64.whl" | sha256sum -c -
+          python3 -m pip install --quiet --no-deps --no-index --target /tmp/zizmor /tmp/zizmor-1.33.1-py3-none-musllinux_1_2_x86_64.whl
+          /tmp/zizmor/bin/zizmor --offline --min-severity medium .github/workflows
       - name: Code rules (Semgrep)
         working-directory: src
         # Rules downloaded from the Semgrep registry; the code is not sent anywhere.
@@ -222,22 +235,27 @@ jobs:
     container: ghcr.io/guillaume-flambard/kaniko:v1.25.25-amorce@sha256:a78591d1a2e135b561092958b1adeecfa9112cf84dbe3cddba07aee2b26e276e
     timeout-minutes: 10
     permissions:
+      id-token: write
       packages: write
+    env:
+      BAO_ADDR: http://coffre.coffre.svc:8200
     steps:
-      - name: Sign and verify (cosign)
+      - name: Sign with the vault key and verify (cosign)
         env:
           TOKEN: ${{ github.token }}
           DIGEST: ${{ needs.image.outputs.digest }}
-          COSIGN_PRIVATE_KEY: ${{ secrets.COSIGN_PRIVATE_KEY }}
-          COSIGN_PASSWORD: ${{ secrets.COSIGN_PASSWORD }}
-          COSIGN_PUBLIC_KEY: ${{ secrets.COSIGN_PUBLIC_KEY }}
         run: |
           set -eu
           case "$DIGEST" in sha256:*) ;; *) echo "no digest from the image job"; exit 1 ;; esac
-          if [ -z "$COSIGN_PRIVATE_KEY" ]; then
-            echo "COSIGN_PRIVATE_KEY is missing from this repository's secrets (/new-project sets it)."
-            exit 1
-          fi
+          # GitHub OIDC token for the vault's audience, then a sign-only vault token.
+          jwt=$(wget -q -O - --header "Authorization: bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" \
+            "$ACTIONS_ID_TOKEN_REQUEST_URL&audience=coffre-memolabs" | sed -n 's/.*"value":"\([^"]*\)".*/\1/p')
+          [ -n "$jwt" ] || { echo "no OIDC token from GitHub"; exit 1; }
+          BAO_TOKEN=$(wget -q -O - --header "Content-Type: application/json" \
+            --post-data "{\"role\":\"chaine-main\",\"jwt\":\"$jwt\"}" "$BAO_ADDR/v1/auth/jwt/login" \
+            | sed -n 's/.*"client_token":"\([^"]*\)".*/\1/p')
+          [ -n "$BAO_TOKEN" ] || { echo "the vault refused this run (only main of memolabs-dev signs)"; exit 1; }
+          export BAO_TOKEN
           auth=$(printf '%s:%s' "$GITHUB_ACTOR" "$TOKEN" | base64 | tr -d '\n')
           printf '{"auths":{"ghcr.io":{"auth":"%s"}}}' "$auth" > /kaniko/.docker/config.json
           image="ghcr.io/$(echo "$GITHUB_REPOSITORY" | tr '[:upper:]' '[:lower:]')"
@@ -246,11 +264,11 @@ jobs:
           # there. The cluster's policy ignores the log accordingly; the key alone is the proof.
           # cosign 3 needs --use-signing-config=false for that; the classic .sig tag is written.
           cosign sign --yes --use-signing-config=false --tlog-upload=false \
-            --new-bundle-format=false --key env://COSIGN_PRIVATE_KEY "$ref"
-          cosign verify --insecure-ignore-tlog=true --key env://COSIGN_PUBLIC_KEY "$ref" > /dev/null
+            --new-bundle-format=false --key openbao://memolabs-images "$ref"
+          cosign verify --insecure-ignore-tlog=true --key openbao://memolabs-images "$ref" > /dev/null
           short=$(echo "$GITHUB_SHA" | cut -c1-12)
           {
-            echo "### $image, signed"
+            echo "### $image, signed by the lab vault"
             echo "\`$image:$short@$DIGEST\`"
             echo "lab-infra's Renovate follows the main tag and opens the deploy PR."
           } >> "$GITHUB_STEP_SUMMARY"
