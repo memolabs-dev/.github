@@ -1,0 +1,4 @@
+# Labels of the lab self-hosted runners (lab-infra plateforme/ci/runners.yaml).
+self-hosted-runner:
+  labels:
+    - lab-vps-memolabs
