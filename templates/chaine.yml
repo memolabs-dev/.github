@@ -1,0 +1,13 @@
+# Memo Labs delivery chain: checks, scans and signed image (memolabs-dev/.github docs/chaine.md).
+name: Chaine
+on: {pull_request: {}, push: {branches: [main]}, workflow_dispatch: {}}
+permissions: {contents: read, packages: write}
+concurrency: {group: "chaine-${{ github.ref }}", cancel-in-progress: "${{ github.event_name == 'pull_request' }}"}
+jobs:
+  chaine:
+    # Our own organisation's chain, followed on main on purpose: one change reaches every repository.
+    uses: memolabs-dev/.github/.github/workflows/chaine.yml@main # zizmor: ignore[unpinned-uses]
+    secrets:
+      COSIGN_PRIVATE_KEY: ${{ secrets.COSIGN_PRIVATE_KEY }}
+      COSIGN_PASSWORD: ${{ secrets.COSIGN_PASSWORD }}
+      COSIGN_PUBLIC_KEY: ${{ secrets.COSIGN_PUBLIC_KEY }}

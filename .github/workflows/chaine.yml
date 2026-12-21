@@ -1,0 +1,255 @@
+# Memo Labs delivery chain (reusable). One pipeline for every private repository of memolabs-dev,
+# on the lab's self-hosted runners (lab-vps-memolabs, lab-infra plateforme/ci). A repository
+# calls it from a five-line workflow (templates/chaine.yml), put there by /new-project.
+# Plan and acceptance: lab-infra docs/chaine-organisation.md. Details: docs/chaine.md.
+#
+# - checks: the project's own lint, tests and build (npm or uv, found from the files).
+# - scans: OSV-Scanner (known vulnerabilities in dependencies) and Semgrep (code rules).
+#   Nothing leaves the runner but rule and advisory downloads; no account, no AI.
+# - image (only if a Dockerfile exists): on a pull request, built without pushing; on main, built
+#   by kaniko, pushed to ghcr.io/<repository> with the tags <sha12> and main, then signed by
+#   cosign in a pod of its own. The lab cluster admits ghcr.io/memolabs-dev images only with this
+#   signature (Kyverno). lab-infra's Renovate follows the main tag and opens the deploy PR.
+#
+# The signing key only reaches the sign job, which runs on main after the image is pushed and
+# never runs the repository's code.
+name: Delivery chain
+
+on:
+  workflow_call:
+    inputs:
+      dockerfile:
+        description: Path of the Dockerfile; the image jobs are skipped when it does not exist
+        type: string
+        default: Dockerfile
+      runner:
+        description: Runner scale set
+        type: string
+        default: lab-vps-memolabs
+    # Only the sign job reads them, on main. Set on each repository by /new-project: on GitHub
+    # Free, organisation secrets are not readable by private repositories.
+    secrets:
+      COSIGN_PRIVATE_KEY: {required: false}
+      COSIGN_PASSWORD: {required: false}
+      COSIGN_PUBLIC_KEY: {required: false}
+
+permissions: {}
+
+jobs:
+  # Finds what the repository is made of, from the GitHub API (no code is run).
+  plan:
+    runs-on: ${{ inputs.runner }}
+    container: node:24-bookworm-slim@sha256:57701ab7c5e907b8a28c043c4ae5dad66156fc2016bc05602f07d688cf2c0202
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    outputs:
+      stack: ${{ steps.find.outputs.stack }}
+      image: ${{ steps.find.outputs.image }}
+    steps:
+      - id: find
+        env:
+          TOKEN: ${{ github.token }}
+          REF: ${{ github.event.pull_request.head.sha || github.sha }}
+          DOCKERFILE: ${{ inputs.dockerfile }}
+        shell: node {0}
+        run: |
+          const fs = require('fs');
+          const api = (path) => fetch(
+            `https://api.github.com/repos/${process.env.GITHUB_REPOSITORY}/contents/${path}?ref=${process.env.REF}`,
+            { headers: { authorization: `Bearer ${process.env.TOKEN}`, accept: 'application/vnd.github+json' } },
+          ).then((r) => {
+            if (r.status === 404) return false;
+            if (!r.ok) throw new Error(`GitHub API ${r.status} for ${path}`);
+            return true;
+          });
+          (async () => {
+            let stack = 'none';
+            if (await api('package.json')) stack = 'npm';
+            else if (await api('pyproject.toml')) stack = 'uv';
+            const image = (await api(process.env.DOCKERFILE)) ? 'yes' : 'no';
+            fs.appendFileSync(process.env.GITHUB_OUTPUT, `stack=${stack}\nimage=${image}\n`);
+            console.log(`stack=${stack} image=${image}`);
+          })().catch((e) => { console.error(e.message); process.exit(1); });
+
+  checks:
+    needs: plan
+    if: needs.plan.outputs.stack != 'none'
+    runs-on: ${{ inputs.runner }}
+    # npm projects: Node 24; uv projects: Python 3.13 with uv.
+    container: ${{ needs.plan.outputs.stack == 'npm' && 'node:24-bookworm-slim@sha256:57701ab7c5e907b8a28c043c4ae5dad66156fc2016bc05602f07d688cf2c0202' || 'ghcr.io/astral-sh/uv:python3.13-bookworm-slim@sha256:531f855bda2c73cd6ef67d56b733b357cea384185b3022bd09f05e002cd144ca' }}
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Lint, tests, build (npm)
+        if: needs.plan.outputs.stack == 'npm'
+        run: |
+          set -eu
+          if [ -f package-lock.json ]; then npm ci; else npm install; fi
+          npm run lint --if-present
+          npm test --if-present
+          npm run build --if-present
+      - name: Lint, tests, build (uv)
+        if: needs.plan.outputs.stack == 'uv'
+        run: |
+          set -eu
+          if [ -f uv.lock ]; then uv sync --locked; else uv sync; fi
+          if uv run --no-sync ruff --version >/dev/null 2>&1; then uv run --no-sync ruff check .; fi
+          if uv run --no-sync pytest --version >/dev/null 2>&1; then uv run --no-sync pytest; fi
+
+  scans:
+    runs-on: ${{ inputs.runner }}
+    # Alpine image: the runner's JavaScript actions do not run in it, so git fetches the code.
+    container: semgrep/semgrep:1.190.0@sha256:7addb2e70ff1a67e571b3b5ace219c6148b3cb0ba533008a6e1cf5d6ef164402
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    steps:
+      - name: Fetch the code
+        env:
+          TOKEN: ${{ github.token }}
+          SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+        run: |
+          set -eu
+          git init -q src
+          cd src
+          git -c http.extraheader="AUTHORIZATION: basic $(printf 'x-access-token:%s' "$TOKEN" | base64 | tr -d '\n')" \
+            fetch -q --depth 1 "https://github.com/${GITHUB_REPOSITORY}.git" "$SHA"
+          git checkout -q FETCH_HEAD
+      - name: Known vulnerabilities in dependencies (OSV-Scanner)
+        working-directory: src
+        run: |
+          set -eu
+          wget -q -O /tmp/osv-scanner https://github.com/google/osv-scanner/releases/download/v2.8.0/osv-scanner_linux_amd64
+          echo "8ef2f8645e489d8801cfa658c6e7baca2a51e8972170a09e80bedd4ccb768494  /tmp/osv-scanner" | sha256sum -c -
+          chmod +x /tmp/osv-scanner
+          # Exit 1: vulnerabilities found. Exit 128: no lockfile, nothing to scan.
+          # A vulnerability accepted on purpose goes in osv-scanner.toml, with its reason.
+          set +e
+          /tmp/osv-scanner scan source --recursive .
+          code=$?
+          set -e
+          if [ "$code" -eq 128 ]; then echo "No lockfile: nothing to scan."; exit 0; fi
+          exit "$code"
+      - name: Code rules (Semgrep)
+        working-directory: src
+        # Rules downloaded from the Semgrep registry; the code is not sent anywhere.
+        # Blocks on rules of severity ERROR only. A finding accepted on purpose: "# nosemgrep: <rule>".
+        run: semgrep scan --config p/default --metrics off --severity ERROR --error --quiet
+
+  # Pull request: does the image still build? No push, no secret, read-only token.
+  image-check:
+    needs: plan
+    if: needs.plan.outputs.image == 'yes' && github.event_name == 'pull_request'
+    runs-on: ${{ inputs.runner }}
+    container: ghcr.io/guillaume-flambard/kaniko:v1.25.25-amorce@sha256:a78591d1a2e135b561092958b1adeecfa9112cf84dbe3cddba07aee2b26e276e
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    steps:
+      # kaniko lays the built image over this container's filesystem: the runner's work and
+      # tool folders (/__w, /__e) are left alone explicitly.
+      - name: Build without pushing (kaniko)
+        env:
+          GIT_USERNAME: x-access-token
+          GIT_PASSWORD: ${{ github.token }}
+          # kaniko cannot read a pull request's merge ref: a pull request builds its own head.
+          REF: refs/heads/${{ github.head_ref }}
+          SHA: ${{ github.event.pull_request.head.sha }}
+          DOCKERFILE: ${{ inputs.dockerfile }}
+        run: |
+          /kaniko/executor \
+            --context "git://github.com/${GITHUB_REPOSITORY}.git#${REF}#${SHA}" \
+            --dockerfile "$DOCKERFILE" \
+            --ignore-path=/__w --ignore-path=/__e \
+            --no-push
+
+  # main: build and push, only once checks and scans are green. No cosign key here.
+  image:
+    needs: [plan, checks, scans]
+    if: >-
+      always() && needs.plan.outputs.image == 'yes' &&
+      github.event_name != 'pull_request' && github.ref == 'refs/heads/main' &&
+      needs.scans.result == 'success' &&
+      (needs.checks.result == 'success' || needs.checks.result == 'skipped')
+    runs-on: ${{ inputs.runner }}
+    container: ghcr.io/guillaume-flambard/kaniko:v1.25.25-amorce@sha256:a78591d1a2e135b561092958b1adeecfa9112cf84dbe3cddba07aee2b26e276e
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      packages: write
+    outputs:
+      digest: ${{ steps.build.outputs.digest }}
+    steps:
+      - name: Registry credentials
+        env:
+          TOKEN: ${{ github.token }}
+        run: |
+          set -eu
+          auth=$(printf '%s:%s' "$GITHUB_ACTOR" "$TOKEN" | base64 | tr -d '\n')
+          printf '{"auths":{"ghcr.io":{"auth":"%s"}}}' "$auth" > /kaniko/.docker/config.json
+      # One step: after kaniko, only the shell already running, /kaniko and the folders kaniko
+      # leaves alone are trusted.
+      - name: Build and push (kaniko)
+        id: build
+        env:
+          GIT_USERNAME: x-access-token
+          GIT_PASSWORD: ${{ github.token }}
+          DOCKERFILE: ${{ inputs.dockerfile }}
+        run: |
+          set -eu
+          image="ghcr.io/$(echo "$GITHUB_REPOSITORY" | tr '[:upper:]' '[:lower:]')"
+          short=$(echo "$GITHUB_SHA" | cut -c1-12)
+          /kaniko/executor \
+            --context "git://github.com/${GITHUB_REPOSITORY}.git#${GITHUB_REF}#${GITHUB_SHA}" \
+            --dockerfile "$DOCKERFILE" \
+            --ignore-path=/__w --ignore-path=/__e \
+            --destination "$image:$short" --destination "$image:main" \
+            --digest-file /kaniko/digest
+          # kaniko writes the digest without a final newline: read then returns 1 at end of file.
+          read -r digest < /kaniko/digest || [ -n "$digest" ]
+          echo "digest=$digest" >> "$GITHUB_OUTPUT"
+
+  sign:
+    needs: image
+    if: always() && needs.image.result == 'success'
+    runs-on: ${{ inputs.runner }}
+    container: ghcr.io/guillaume-flambard/kaniko:v1.25.25-amorce@sha256:a78591d1a2e135b561092958b1adeecfa9112cf84dbe3cddba07aee2b26e276e
+    timeout-minutes: 10
+    permissions:
+      packages: write
+    steps:
+      - name: Sign and verify (cosign)
+        env:
+          TOKEN: ${{ github.token }}
+          DIGEST: ${{ needs.image.outputs.digest }}
+          COSIGN_PRIVATE_KEY: ${{ secrets.COSIGN_PRIVATE_KEY }}
+          COSIGN_PASSWORD: ${{ secrets.COSIGN_PASSWORD }}
+          COSIGN_PUBLIC_KEY: ${{ secrets.COSIGN_PUBLIC_KEY }}
+        run: |
+          set -eu
+          case "$DIGEST" in sha256:*) ;; *) echo "no digest from the image job"; exit 1 ;; esac
+          if [ -z "$COSIGN_PRIVATE_KEY" ]; then
+            echo "COSIGN_PRIVATE_KEY is missing from this repository's secrets (/new-project sets it)."
+            exit 1
+          fi
+          auth=$(printf '%s:%s' "$GITHUB_ACTOR" "$TOKEN" | base64 | tr -d '\n')
+          printf '{"auths":{"ghcr.io":{"auth":"%s"}}}' "$auth" > /kaniko/.docker/config.json
+          image="ghcr.io/$(echo "$GITHUB_REPOSITORY" | tr '[:upper:]' '[:lower:]')"
+          ref="$image@$DIGEST"
+          # Not sent to the public Rekor log: the package is private and its name would be public
+          # there. The cluster's policy ignores the log accordingly; the key alone is the proof.
+          # cosign 3 needs --use-signing-config=false for that; the classic .sig tag is written.
+          cosign sign --yes --use-signing-config=false --tlog-upload=false \
+            --new-bundle-format=false --key env://COSIGN_PRIVATE_KEY "$ref"
+          cosign verify --insecure-ignore-tlog=true --key env://COSIGN_PUBLIC_KEY "$ref" > /dev/null
+          short=$(echo "$GITHUB_SHA" | cut -c1-12)
+          {
+            echo "### $image, signed"
+            echo "\`$image:$short@$DIGEST\`"
+            echo "lab-infra's Renovate follows the main tag and opens the deploy PR."
+          } >> "$GITHUB_STEP_SUMMARY"
