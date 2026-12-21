@@ -66,7 +66,7 @@ jobs:
             const image = (await api(process.env.DOCKERFILE)) ? 'yes' : 'no';
             fs.appendFileSync(process.env.GITHUB_OUTPUT, `stack=${stack}\nimage=${image}\n`);
             console.log(`stack=${stack} image=${image}`);
-          })().catch((e) => { console.error(e.message); process.exit(1); });
+          })().catch((e) => { console.error(e.message, e.cause ? String(e.cause) : ""); process.exit(1); });
 
   checks:
     needs: plan
@@ -259,10 +259,13 @@ jobs:
             fetch(process.argv[1]).then(async (r) => {
               if (!r.ok) throw new Error("cosign download: HTTP " + r.status);
               require("fs").writeFileSync("/tmp/cosign", Buffer.from(await r.arrayBuffer()));
-            }).catch((e) => { console.error(e.message); process.exit(1); });
+            }).catch((e) => { console.error(e.message, e.cause ? String(e.cause) : ""); process.exit(1); });
           ' https://github.com/sigstore/cosign/releases/download/v3.1.7/cosign-linux-amd64
           echo "51c91de4d1a42872db0067b48518175e8cb08f6c1d53c21bdc8cb1c552f53afe  /tmp/cosign" | sha256sum -c -
           chmod +x /tmp/cosign
+          # This image has no system CA bundle; cosign (Go) gets the same roots Node trusts.
+          node -p 'require("tls").rootCertificates.join("\n")' > /tmp/racines.pem
+          export SSL_CERT_FILE=/tmp/racines.pem
           # GitHub OIDC token for the vault's audience, then a sign-only vault token.
           BAO_TOKEN=$(node -e '
             (async () => {
@@ -276,7 +279,7 @@ jobs:
                 body: JSON.stringify({ role: "chaine-main", jwt }) });
               if (!v.ok) throw new Error("the vault refused this run (only main of memolabs-dev signs): HTTP " + v.status);
               process.stdout.write((await v.json()).auth.client_token);
-            })().catch((e) => { console.error(e.message); process.exit(1); });
+            })().catch((e) => { console.error(e.message, e.cause ? String(e.cause) : ""); process.exit(1); });
           ')
           [ -n "$BAO_TOKEN" ] || { echo "no token from the vault"; exit 1; }
           echo "::add-mask::$BAO_TOKEN"
