@@ -12,7 +12,8 @@
 #   signature (Kyverno). lab-infra's Renovate follows the main tag and opens the deploy PR.
 #
 # The signing key only reaches the sign job, which runs on main after the image is pushed and
-# never runs the repository's code.
+# never runs the repository's code. Anyone who can push a branch can still read it by editing the
+# workflow in a pull request, hence one key per repository (docs/chaine.md).
 name: Delivery chain
 
 on:

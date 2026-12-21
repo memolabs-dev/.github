@@ -30,8 +30,13 @@ Flux déploie.
 ## Secrets
 
 Le job `sign` lit `COSIGN_PRIVATE_KEY`, `COSIGN_PASSWORD` et `COSIGN_PUBLIC_KEY`, secrets du dépôt
-(sur l'offre gratuite, un dépôt privé ne lit pas les secrets de l'organisation). `/new-project` les
-pose. Aucun autre job ne les reçoit, et `sign` n'exécute pas le code du dépôt.
+(sur l'offre gratuite, un dépôt privé ne lit pas les secrets de l'organisation). Aucun autre job
+ne les reçoit, et `sign` n'exécute pas le code du dépôt.
+
+Une personne qui peut pousser une branche du dépôt peut quand même lire ces secrets, en modifiant
+le workflow dans sa PR : GitHub ne les retire qu'aux PR venant d'un fork, et l'offre gratuite n'a
+pas de secrets réservés à main dans un dépôt privé. C'est pourquoi chaque dépôt a sa propre paire
+de clés, créée par `/new-project` : sa clé ne fait admettre par le cluster que l'image de ce dépôt.
 
 ## Ce qui sort du runner
 
