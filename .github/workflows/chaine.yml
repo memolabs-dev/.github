@@ -66,7 +66,7 @@ jobs:
             const image = (await api(process.env.DOCKERFILE)) ? 'yes' : 'no';
             fs.appendFileSync(process.env.GITHUB_OUTPUT, `stack=${stack}\nimage=${image}\n`);
             console.log(`stack=${stack} image=${image}`);
-          })().catch((e) => { console.error(e.message); process.exit(1); });
+          })().catch((e) => { console.error(e.message, e.cause ? String(e.cause) : ""); process.exit(1); });
 
   checks:
     needs: plan
@@ -232,13 +232,15 @@ jobs:
     needs: image
     if: ${{ !cancelled() && needs.image.result == 'success' }}
     runs-on: lab-vps-memolabs
-    container: ghcr.io/guillaume-flambard/kaniko:v1.25.25-amorce@sha256:a78591d1a2e135b561092958b1adeecfa9112cf84dbe3cddba07aee2b26e276e
+    # Node checks TLS certificates when it asks GitHub for the OIDC token (busybox wget does not).
+    container: node:24-bookworm-slim@sha256:57701ab7c5e907b8a28c043c4ae5dad66156fc2016bc05602f07d688cf2c0202
     timeout-minutes: 10
     permissions:
       id-token: write
       packages: write
     env:
       BAO_ADDR: http://coffre.coffre.svc:8200
+      DOCKER_CONFIG: /tmp/docker
     steps:
       - name: Sign with the vault key and verify (cosign)
         env:
@@ -252,31 +254,58 @@ jobs:
             sha256:*:64:*) ;;
             *) echo "no valid digest from the image job"; exit 1 ;;
           esac
+          # cosign 3.1.7, checked against the release's checksums file (itself signed by sigstore).
+          node -e '
+            fetch(process.argv[1]).then(async (r) => {
+              if (!r.ok) throw new Error("cosign download: HTTP " + r.status);
+              require("fs").writeFileSync("/tmp/cosign", Buffer.from(await r.arrayBuffer()));
+            }).catch((e) => { console.error(e.message, e.cause ? String(e.cause) : ""); process.exit(1); });
+          ' https://github.com/sigstore/cosign/releases/download/v3.1.7/cosign-linux-amd64
+          echo "51c91de4d1a42872db0067b48518175e8cb08f6c1d53c21bdc8cb1c552f53afe  /tmp/cosign" | sha256sum -c -
+          chmod +x /tmp/cosign
+          # This image has no system CA bundle; cosign (Go) gets the same roots Node trusts.
+          node -p 'require("tls").rootCertificates.join("\n")' > /tmp/racines.pem
+          export SSL_CERT_FILE=/tmp/racines.pem
           # GitHub OIDC token for the vault's audience, then a sign-only vault token.
-          jwt=$(wget -q -O - --header "Authorization: bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" \
-            "$ACTIONS_ID_TOKEN_REQUEST_URL&audience=coffre-memolabs" | sed -n 's/.*"value":"\([^"]*\)".*/\1/p')
-          [ -n "$jwt" ] || { echo "no OIDC token from GitHub"; exit 1; }
-          BAO_TOKEN=$(wget -q -O - --header "Content-Type: application/json" \
-            --post-data "{\"role\":\"chaine-main\",\"jwt\":\"$jwt\"}" "$BAO_ADDR/v1/auth/jwt/login" \
-            | sed -n 's/.*"client_token":"\([^"]*\)".*/\1/p')
-          [ -n "$BAO_TOKEN" ] || { echo "the vault refused this run (only main of memolabs-dev signs)"; exit 1; }
+          BAO_TOKEN=$(node -e '
+            (async () => {
+              const env = process.env;
+              const g = await fetch(env.ACTIONS_ID_TOKEN_REQUEST_URL + "&audience=coffre-memolabs",
+                { headers: { Authorization: "bearer " + env.ACTIONS_ID_TOKEN_REQUEST_TOKEN } });
+              if (!g.ok) throw new Error("no OIDC token from GitHub: HTTP " + g.status);
+              const jwt = (await g.json()).value;
+              const v = await fetch(env.BAO_ADDR + "/v1/auth/jwt/login", {
+                method: "POST", headers: { "Content-Type": "application/json" },
+                body: JSON.stringify({ role: "chaine-main", jwt }) });
+              if (!v.ok) throw new Error("the vault refused this run (only main of memolabs-dev signs): HTTP " + v.status);
+              process.stdout.write((await v.json()).auth.client_token);
+            })().catch((e) => { console.error(e.message, e.cause ? String(e.cause) : ""); process.exit(1); });
+          ')
+          [ -n "$BAO_TOKEN" ] || { echo "no token from the vault"; exit 1; }
+          echo "::add-mask::$BAO_TOKEN"
           export BAO_TOKEN
+          mkdir -p "$DOCKER_CONFIG"
           auth=$(printf '%s:%s' "$GITHUB_ACTOR" "$TOKEN" | base64 | tr -d '\n')
-          printf '{"auths":{"ghcr.io":{"auth":"%s"}}}' "$auth" > /kaniko/.docker/config.json
+          printf '{"auths":{"ghcr.io":{"auth":"%s"}}}' "$auth" > "$DOCKER_CONFIG/config.json"
           image="ghcr.io/$(echo "$GITHUB_REPOSITORY" | tr '[:upper:]' '[:lower:]')"
           ref="$image@$DIGEST"
           # Not sent to the public Rekor log: the package is private and its name would be public
           # there. The cluster's policy ignores the log accordingly; the key alone is the proof.
           # cosign 3 needs --use-signing-config=false for that; the classic .sig tag is written.
-          cosign sign --yes --use-signing-config=false --tlog-upload=false \
+          /tmp/cosign sign --yes --use-signing-config=false --tlog-upload=false \
             --new-bundle-format=false --key openbao://memolabs-images "$ref"
           # Verified locally with the public key the cluster's policy holds (the sign-only token
           # cannot call the vault's verify endpoint).
-          cosign public-key --key openbao://memolabs-images > /tmp/coffre.pub
-          cosign verify --insecure-ignore-tlog=true --key /tmp/coffre.pub "$ref" > /dev/null
+          /tmp/cosign public-key --key openbao://memolabs-images > /tmp/coffre.pub
+          /tmp/cosign verify --insecure-ignore-tlog=true --key /tmp/coffre.pub "$ref" > /dev/null
+          rm -f "$DOCKER_CONFIG/config.json"
           short=$(echo "$GITHUB_SHA" | cut -c1-12)
           {
             echo "### $image, signed by the lab vault"
             echo "\`$image:$short@$DIGEST\`"
             echo "lab-infra's Renovate follows the main tag and opens the deploy PR."
+            echo "Vault public key, the one lab-infra's admission policy checks:"
+            echo '```'
+            cat /tmp/coffre.pub
+            echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
