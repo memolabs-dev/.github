@@ -12,10 +12,10 @@ Un dépôt privé de memolabs-dev contient `.github/workflows/chaine.yml`, copie
 |---|---|---|---|
 | plan | toujours | lit par l'API la présence de `package.json`, `pyproject.toml`, `Dockerfile` | |
 | checks | projet npm ou uv | npm : `npm ci`, `lint`, `test`, `build` s'ils existent ; uv : `uv sync`, ruff et pytest s'ils sont installés | un échec |
-| scans | toujours | OSV-Scanner (failles connues des dépendances), Semgrep `p/default` | une faille connue, une règle de gravité ERROR |
+| scans | toujours | OSV-Scanner (failles connues des dépendances), gitleaks (secrets dans le code), zizmor (workflows GitHub, gravité medium et plus), Semgrep `p/default` | une faille connue, un secret, un constat zizmor, une règle Semgrep de gravité ERROR |
 | image-check | PR, si Dockerfile | kaniko construit sans pousser, sans secret | l'image ne se construit pas |
 | image | main, contrôles verts | kaniko pousse `ghcr.io/<dépôt>:<sha12>` et `:main` | |
-| sign | après image | cosign signe l'empreinte, puis la vérifie | clé absente ou signature fausse |
+| sign | après image | cosign signe l'empreinte avec la clé du coffre du lab, puis la vérifie avec sa clé publique | le coffre refuse le jeton, ou signature fausse |
 
 Ensuite, côté lab-infra : Renovate voit la nouvelle empreinte de `:main` et ouvre la PR de mise en
 ligne ; `scans.sh` y bloque une faille CRITICAL corrigée ; Kyverno refuse une image non signée ;
@@ -26,6 +26,8 @@ Flux déploie.
 - OSV-Scanner : une entrée dans `osv-scanner.toml` à la racine, avec la raison et une date de fin
   (`[[IgnoredVulns]]`, `id`, `ignoreUntil`, `reason`).
 - Semgrep : `# nosemgrep: <règle>` sur la ligne, avec la raison en commentaire.
+- gitleaks : l'empreinte du constat dans `.gitleaksignore` à la racine, avec la raison en commentaire.
+- zizmor : `# zizmor: ignore[<règle>]` sur la ligne, avec la raison en commentaire.
 
 ## Signature, sans clé chez GitHub
 
