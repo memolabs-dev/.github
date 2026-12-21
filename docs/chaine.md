@@ -37,6 +37,11 @@ main) sur main, runner auto-hébergé. Les jobs tournent toujours sur `lab-vps-m
 peut pas choisir un autre runner. Une branche, une PR ou un fichier d'appel modifié n'obtient rien. La clé ne quitte jamais le coffre ; Kyverno vérifie sa
 clé publique. Chaque signature est écrite dans le journal d'audit du coffre.
 
+Le job tourne dans l'image Node épinglée, qui vérifie le certificat TLS de GitHub quand elle demande
+le jeton OIDC (le `wget` de busybox ne le vérifie pas). cosign 3.1.7 y est téléchargé et contrôlé par
+son empreinte, celle de la liste signée par sigstore. La clé publique du coffre figure dans le
+résumé du job : c'est celle que la politique d'admission de lab-infra doit porter.
+
 Le dépôt n'a rien à poser : le fichier d'appel donne seulement `id-token: write`.
 
 Une seule clé signe les images de tous les dépôts : la signature dit « construit et signé par la
