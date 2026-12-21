@@ -14,7 +14,11 @@
 # No signing key exists on GitHub: the sign job presents its GitHub OIDC token to the lab's vault
 # (OpenBao, lab-infra plateforme/ci/coffre.yaml), which only grants a 5-minute, sign-only token
 # when the token proves organisation memolabs-dev, this workflow taken from main, and a push (or a
-# manual run) on main. A branch, a pull request or an edited workflow gets nothing.
+# manual run) on main, on our self-hosted runners, from a private repository. A branch, a pull
+# request or an edited calling file gets nothing. The image and sign jobs always run on
+# lab-vps-memolabs: the caller cannot choose a runner of its own. What is signed is "what the build
+# of main produced": the Dockerfile's RUN steps run in the image job and are trusted as main is.
+# One vault key signs the images of every repository.
 name: Delivery chain
 
 on:
@@ -24,17 +28,13 @@ on:
         description: Path of the Dockerfile; the image jobs are skipped when it does not exist
         type: string
         default: Dockerfile
-      runner:
-        description: Runner scale set
-        type: string
-        default: lab-vps-memolabs
 
 permissions: {}
 
 jobs:
   # Finds what the repository is made of, from the GitHub API (no code is run).
   plan:
-    runs-on: ${{ inputs.runner }}
+    runs-on: lab-vps-memolabs
     container: node:24-bookworm-slim@sha256:57701ab7c5e907b8a28c043c4ae5dad66156fc2016bc05602f07d688cf2c0202
     timeout-minutes: 5
     permissions:
@@ -71,7 +71,7 @@ jobs:
   checks:
     needs: plan
     if: needs.plan.outputs.stack != 'none'
-    runs-on: ${{ inputs.runner }}
+    runs-on: lab-vps-memolabs
     # npm projects: Node 24; uv projects: Python 3.13 with uv.
     container: ${{ needs.plan.outputs.stack == 'npm' && 'node:24-bookworm-slim@sha256:57701ab7c5e907b8a28c043c4ae5dad66156fc2016bc05602f07d688cf2c0202' || 'ghcr.io/astral-sh/uv:python3.13-bookworm-slim@sha256:531f855bda2c73cd6ef67d56b733b357cea384185b3022bd09f05e002cd144ca' }}
     timeout-minutes: 30
@@ -98,7 +98,7 @@ jobs:
           if uv run --no-sync pytest --version >/dev/null 2>&1; then uv run --no-sync pytest; fi
 
   scans:
-    runs-on: ${{ inputs.runner }}
+    runs-on: lab-vps-memolabs
     # Alpine image: the runner's JavaScript actions do not run in it, so git fetches the code.
     container: semgrep/semgrep:1.190.0@sha256:7addb2e70ff1a67e571b3b5ace219c6148b3cb0ba533008a6e1cf5d6ef164402
     timeout-minutes: 20
@@ -159,7 +159,7 @@ jobs:
   image-check:
     needs: plan
     if: needs.plan.outputs.image == 'yes' && github.event_name == 'pull_request'
-    runs-on: ${{ inputs.runner }}
+    runs-on: lab-vps-memolabs
     container: ghcr.io/guillaume-flambard/kaniko:v1.25.25-amorce@sha256:a78591d1a2e135b561092958b1adeecfa9112cf84dbe3cddba07aee2b26e276e
     timeout-minutes: 30
     permissions:
@@ -186,11 +186,11 @@ jobs:
   image:
     needs: [plan, checks, scans]
     if: >-
-      always() && needs.plan.outputs.image == 'yes' &&
+      !cancelled() && needs.plan.outputs.image == 'yes' &&
       github.event_name != 'pull_request' && github.ref == 'refs/heads/main' &&
       needs.scans.result == 'success' &&
       (needs.checks.result == 'success' || needs.checks.result == 'skipped')
-    runs-on: ${{ inputs.runner }}
+    runs-on: lab-vps-memolabs
     container: ghcr.io/guillaume-flambard/kaniko:v1.25.25-amorce@sha256:a78591d1a2e135b561092958b1adeecfa9112cf84dbe3cddba07aee2b26e276e
     timeout-minutes: 30
     permissions:
@@ -230,8 +230,8 @@ jobs:
 
   sign:
     needs: image
-    if: always() && needs.image.result == 'success'
-    runs-on: ${{ inputs.runner }}
+    if: ${{ !cancelled() && needs.image.result == 'success' }}
+    runs-on: lab-vps-memolabs
     container: ghcr.io/guillaume-flambard/kaniko:v1.25.25-amorce@sha256:a78591d1a2e135b561092958b1adeecfa9112cf84dbe3cddba07aee2b26e276e
     timeout-minutes: 10
     permissions:
@@ -246,7 +246,12 @@ jobs:
           DIGEST: ${{ needs.image.outputs.digest }}
         run: |
           set -eu
-          case "$DIGEST" in sha256:*) ;; *) echo "no digest from the image job"; exit 1 ;; esac
+          hex=${DIGEST#sha256:}
+          case "$DIGEST:${#hex}:$hex" in
+            sha256:*:64:*[!0-9a-f]*) echo "no valid digest from the image job"; exit 1 ;;
+            sha256:*:64:*) ;;
+            *) echo "no valid digest from the image job"; exit 1 ;;
+          esac
           # GitHub OIDC token for the vault's audience, then a sign-only vault token.
           jwt=$(wget -q -O - --header "Authorization: bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" \
             "$ACTIONS_ID_TOKEN_REQUEST_URL&audience=coffre-memolabs" | sed -n 's/.*"value":"\([^"]*\)".*/\1/p')
@@ -265,7 +270,10 @@ jobs:
           # cosign 3 needs --use-signing-config=false for that; the classic .sig tag is written.
           cosign sign --yes --use-signing-config=false --tlog-upload=false \
             --new-bundle-format=false --key openbao://memolabs-images "$ref"
-          cosign verify --insecure-ignore-tlog=true --key openbao://memolabs-images "$ref" > /dev/null
+          # Verified locally with the public key the cluster's policy holds (the sign-only token
+          # cannot call the vault's verify endpoint).
+          cosign public-key --key openbao://memolabs-images > /tmp/coffre.pub
+          cosign verify --insecure-ignore-tlog=true --key /tmp/coffre.pub "$ref" > /dev/null
           short=$(echo "$GITHUB_SHA" | cut -c1-12)
           {
             echo "### $image, signed by the lab vault"

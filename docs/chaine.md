@@ -32,11 +32,18 @@ Flux déploie.
 Le job `sign` n'a aucun secret. Il demande à GitHub un jeton OIDC et le présente au coffre de clés
 du lab (OpenBao, lab-infra `plateforme/ci/coffre.yaml`). Le coffre ne rend un jeton de 5 minutes, qui
 ne sait que signer avec la clé `memolabs-images`, que si le jeton GitHub prouve : organisation
-memolabs-dev, ce workflow pris sur main, push (ou lancement à la main) sur main. Une branche, une
-PR ou un workflow modifié n'obtient rien. La clé ne quitte jamais le coffre ; Kyverno vérifie sa
+memolabs-dev (par son identifiant), dépôt privé, ce workflow pris sur main, push (ou lancement à la
+main) sur main, runner auto-hébergé. Les jobs tournent toujours sur `lab-vps-memolabs` : l'appel ne
+peut pas choisir un autre runner. Une branche, une PR ou un fichier d'appel modifié n'obtient rien. La clé ne quitte jamais le coffre ; Kyverno vérifie sa
 clé publique. Chaque signature est écrite dans le journal d'audit du coffre.
 
 Le dépôt n'a rien à poser : le fichier d'appel donne seulement `id-token: write`.
+
+Une seule clé signe les images de tous les dépôts : la signature dit « construit et signé par la
+chaîne depuis main d'un dépôt privé de memolabs-dev », pas « image de tel dépôt ». Ce qui est signé
+est ce que le build de main a produit : les `RUN` du Dockerfile tournent dans le job `image` et sont
+crus comme le code de main. Ce dépôt (`.github`) porte donc la confiance de toute la chaîne : sa
+branche main n'accepte que des PR.
 
 Limite de l'offre gratuite : sans protection de branche sur un dépôt privé, une personne qui a
 l'écriture peut pousser sur main. La signature prouve « construit par la chaîne depuis main »,
