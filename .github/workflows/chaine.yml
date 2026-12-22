@@ -85,6 +85,9 @@ jobs:
         if: needs.plan.outputs.stack == 'npm'
         run: |
           set -eu
+          # After each step, ARC copies the whole workspace back to the runner pod, capped at 1 GiB of
+          # disk: above it the pod is evicted and the job hangs, then fails. No later step needs these.
+          trap 'rm -rf node_modules .next' EXIT
           if [ -f package-lock.json ]; then npm ci; else npm install; fi
           npm run lint --if-present
           npm test --if-present
@@ -93,6 +96,7 @@ jobs:
         if: needs.plan.outputs.stack == 'uv'
         run: |
           set -eu
+          trap 'rm -rf .venv' EXIT # same reason as npm above
           if [ -f uv.lock ]; then uv sync --locked; else uv sync; fi
           if uv run --no-sync ruff --version >/dev/null 2>&1; then uv run --no-sync ruff check .; fi
           if uv run --no-sync pytest --version >/dev/null 2>&1; then uv run --no-sync pytest; fi
