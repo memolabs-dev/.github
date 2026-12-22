@@ -1,6 +1,7 @@
 name: Validate Memo Labs automation specifications
 
 on:
+  pull_request:
   workflow_dispatch:
 
 permissions:
