@@ -151,7 +151,7 @@ jobs:
     needs: scans
     if: ${{ !cancelled() && needs.scans.outputs.image == 'yes' && github.event_name == 'pull_request' }}
     runs-on: lab-vps-memolabs
-    container: ghcr.io/guillaume-flambard/kaniko:v1.25.25-amorce@sha256:a78591d1a2e135b561092958b1adeecfa9112cf84dbe3cddba07aee2b26e276e
+    container: ghcr.io/guillaume-flambard/kaniko:v1.25.25@sha256:803b027ed8c7fb2b15e9c58d473b4df6d456a0d9a784d308df1b7927ff53cee1
     timeout-minutes: 30
     permissions:
       contents: read
@@ -182,7 +182,7 @@ jobs:
       needs.scans.result == 'success' &&
       (needs.checks.result == 'success' || needs.checks.result == 'skipped')
     runs-on: lab-vps-memolabs
-    container: ghcr.io/guillaume-flambard/kaniko:v1.25.25-amorce@sha256:a78591d1a2e135b561092958b1adeecfa9112cf84dbe3cddba07aee2b26e276e
+    container: ghcr.io/guillaume-flambard/kaniko:v1.25.25@sha256:803b027ed8c7fb2b15e9c58d473b4df6d456a0d9a784d308df1b7927ff53cee1
     timeout-minutes: 30
     permissions:
       contents: read
