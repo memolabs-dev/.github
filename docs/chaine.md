@@ -10,9 +10,8 @@ Un dépôt privé de memolabs-dev contient `.github/workflows/chaine.yml`, copie
 
 | Job | Quand | Ce qu'il fait | Bloque si |
 |---|---|---|---|
-| plan | toujours | lit par l'API la présence de `package.json`, `pyproject.toml`, `Dockerfile` | |
-| checks | projet npm ou uv | npm : `npm ci`, `lint`, `test`, `build` s'ils existent ; uv : `uv sync`, ruff et pytest s'ils sont installés | un échec |
-| scans | toujours | OSV-Scanner (failles connues des dépendances), gitleaks (secrets dans le code), zizmor (workflows GitHub, gravité medium et plus), Semgrep `p/default` | une faille connue, un secret, un constat zizmor, une règle Semgrep de gravité ERROR |
+| checks | projet npm ou uv | npm : `npm ci`, `lint`, `test` s'ils existent, et `build` sans Dockerfile (sinon le job image construit le projet) ; uv : `uv sync`, ruff et pytest s'ils sont installés | un échec |
+| scans | toujours | repère `package.json`, `pyproject.toml`, `Dockerfile`, puis OSV-Scanner (failles connues des dépendances), gitleaks (secrets dans le code), zizmor (workflows GitHub, gravité medium et plus), Semgrep `p/default` | une faille connue, un secret, un constat zizmor, une règle Semgrep de gravité ERROR |
 | image-check | PR, si Dockerfile | kaniko construit sans pousser, sans secret | l'image ne se construit pas |
 | image | main, contrôles verts | kaniko pousse `ghcr.io/<dépôt>:<sha12>` et `:main` | |
 | sign | après image | cosign signe l'empreinte avec la clé du coffre du lab, puis la vérifie avec sa clé publique | le coffre refuse le jeton, ou signature fausse |
