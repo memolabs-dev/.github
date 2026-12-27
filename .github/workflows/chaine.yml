@@ -3,9 +3,11 @@
 # calls it from a five-line workflow (templates/chaine.yml), put there by /new-project.
 # Plan and acceptance: lab-infra docs/chaine-organisation.md. Details: docs/chaine.md.
 #
-# - checks: the project's own lint, tests and build (npm or uv, found from the files).
-# - scans: OSV-Scanner (known vulnerabilities in dependencies) and Semgrep (code rules).
-#   Nothing leaves the runner but rule and advisory downloads; no account, no AI.
+# - scans: finds what the repository is made of (npm or uv, Dockerfile), then OSV-Scanner (known
+#   vulnerabilities in dependencies), gitleaks, zizmor and Semgrep (code rules). Nothing leaves the
+#   runner but rule and advisory downloads; no account, no AI.
+# - checks: the project's own lint and tests, and its build when there is no Dockerfile: with one,
+#   the image job builds the project, once.
 # - image (only if a Dockerfile exists): on a pull request, built without pushing; on main, built
 #   by kaniko, pushed to ghcr.io/<repository> with the tags <sha12> and main, then signed by
 #   cosign in a pod of its own. The lab cluster admits ghcr.io/memolabs-dev images only with this
@@ -19,6 +21,7 @@
 # lab-vps-memolabs: the caller cannot choose a runner of its own. What is signed is "what the build
 # of main produced": the Dockerfile's RUN steps run in the image job and are trusted as main is.
 # One vault key signs the images of every repository.
+# The lab runs one job at a time and starting one takes about a minute: keep the jobs few.
 name: Delivery chain
 
 on:
@@ -32,48 +35,13 @@ on:
 permissions: {}
 
 jobs:
-  # Finds what the repository is made of, from the GitHub API (no code is run).
-  plan:
-    runs-on: lab-vps-memolabs
-    container: node:24-bookworm-slim@sha256:57701ab7c5e907b8a28c043c4ae5dad66156fc2016bc05602f07d688cf2c0202
-    timeout-minutes: 5
-    permissions:
-      contents: read
-    outputs:
-      stack: ${{ steps.find.outputs.stack }}
-      image: ${{ steps.find.outputs.image }}
-    steps:
-      - id: find
-        env:
-          TOKEN: ${{ github.token }}
-          REF: ${{ github.event.pull_request.head.sha || github.sha }}
-          DOCKERFILE: ${{ inputs.dockerfile }}
-        shell: node {0}
-        run: |
-          const fs = require('fs');
-          const api = (path) => fetch(
-            `https://api.github.com/repos/${process.env.GITHUB_REPOSITORY}/contents/${path}?ref=${process.env.REF}`,
-            { headers: { authorization: `Bearer ${process.env.TOKEN}`, accept: 'application/vnd.github+json' } },
-          ).then((r) => {
-            if (r.status === 404) return false;
-            if (!r.ok) throw new Error(`GitHub API ${r.status} for ${path}`);
-            return true;
-          });
-          (async () => {
-            let stack = 'none';
-            if (await api('package.json')) stack = 'npm';
-            else if (await api('pyproject.toml')) stack = 'uv';
-            const image = (await api(process.env.DOCKERFILE)) ? 'yes' : 'no';
-            fs.appendFileSync(process.env.GITHUB_OUTPUT, `stack=${stack}\nimage=${image}\n`);
-            console.log(`stack=${stack} image=${image}`);
-          })().catch((e) => { console.error(e.message, e.cause ? String(e.cause) : ""); process.exit(1); });
-
   checks:
-    needs: plan
-    if: needs.plan.outputs.stack != 'none'
+    needs: scans
+    # Runs even when a scan is red: one run reports everything.
+    if: ${{ !cancelled() && (needs.scans.outputs.stack == 'npm' || needs.scans.outputs.stack == 'uv') }}
     runs-on: lab-vps-memolabs
     # npm projects: Node 24; uv projects: Python 3.13 with uv.
-    container: ${{ needs.plan.outputs.stack == 'npm' && 'node:24-bookworm-slim@sha256:57701ab7c5e907b8a28c043c4ae5dad66156fc2016bc05602f07d688cf2c0202' || 'ghcr.io/astral-sh/uv:python3.13-bookworm-slim@sha256:531f855bda2c73cd6ef67d56b733b357cea384185b3022bd09f05e002cd144ca' }}
+    container: ${{ needs.scans.outputs.stack == 'npm' && 'node:24-bookworm-slim@sha256:57701ab7c5e907b8a28c043c4ae5dad66156fc2016bc05602f07d688cf2c0202' || 'ghcr.io/astral-sh/uv:python3.13-bookworm-slim@sha256:531f855bda2c73cd6ef67d56b733b357cea384185b3022bd09f05e002cd144ca' }}
     timeout-minutes: 30
     permissions:
       contents: read
@@ -82,7 +50,9 @@ jobs:
         with:
           persist-credentials: false
       - name: Lint, tests, build (npm)
-        if: needs.plan.outputs.stack == 'npm'
+        if: needs.scans.outputs.stack == 'npm'
+        env:
+          IMAGE: ${{ needs.scans.outputs.image }}
         run: |
           set -eu
           # After each step, ARC copies the whole workspace back to the runner pod, capped at 1 GiB of
@@ -91,9 +61,9 @@ jobs:
           if [ -f package-lock.json ]; then npm ci; else npm install; fi
           npm run lint --if-present
           npm test --if-present
-          npm run build --if-present
+          if [ "$IMAGE" = yes ]; then echo "Built by the image job."; else npm run build --if-present; fi
       - name: Lint, tests, build (uv)
-        if: needs.plan.outputs.stack == 'uv'
+        if: needs.scans.outputs.stack == 'uv'
         run: |
           set -eu
           trap 'rm -rf .venv' EXIT # same reason as npm above
@@ -108,6 +78,9 @@ jobs:
     timeout-minutes: 20
     permissions:
       contents: read
+    outputs:
+      stack: ${{ steps.find.outputs.stack }}
+      image: ${{ steps.find.outputs.image }}
     steps:
       - name: Fetch the code
         env:
@@ -120,6 +93,20 @@ jobs:
           git -c http.extraheader="AUTHORIZATION: basic $(printf 'x-access-token:%s' "$TOKEN" | base64 | tr -d '\n')" \
             fetch -q --depth 1 "https://github.com/${GITHUB_REPOSITORY}.git" "$SHA"
           git checkout -q FETCH_HEAD
+      - name: What the repository is made of
+        id: find
+        working-directory: src
+        env:
+          DOCKERFILE: ${{ inputs.dockerfile }}
+        run: |
+          set -eu
+          stack=none
+          if [ -f package.json ]; then stack=npm; elif [ -f pyproject.toml ]; then stack=uv; fi
+          image=no
+          if [ -f "$DOCKERFILE" ]; then image=yes; fi
+          echo "stack=$stack" >> "$GITHUB_OUTPUT"
+          echo "image=$image" >> "$GITHUB_OUTPUT"
+          echo "stack=$stack image=$image"
       - name: Known vulnerabilities in dependencies (OSV-Scanner)
         working-directory: src
         run: |
@@ -161,8 +148,8 @@ jobs:
 
   # Pull request: does the image still build? No push, no secret, read-only token.
   image-check:
-    needs: plan
-    if: needs.plan.outputs.image == 'yes' && github.event_name == 'pull_request'
+    needs: scans
+    if: ${{ !cancelled() && needs.scans.outputs.image == 'yes' && github.event_name == 'pull_request' }}
     runs-on: lab-vps-memolabs
     container: ghcr.io/guillaume-flambard/kaniko:v1.25.25-amorce@sha256:a78591d1a2e135b561092958b1adeecfa9112cf84dbe3cddba07aee2b26e276e
     timeout-minutes: 30
@@ -188,9 +175,9 @@ jobs:
 
   # main: build and push, only once checks and scans are green. No cosign key here.
   image:
-    needs: [plan, checks, scans]
+    needs: [checks, scans]
     if: >-
-      !cancelled() && needs.plan.outputs.image == 'yes' &&
+      !cancelled() && needs.scans.outputs.image == 'yes' &&
       github.event_name != 'pull_request' && github.ref == 'refs/heads/main' &&
       needs.scans.result == 'success' &&
       (needs.checks.result == 'success' || needs.checks.result == 'skipped')
