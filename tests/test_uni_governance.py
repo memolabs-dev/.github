@@ -49,7 +49,7 @@ class UniGovernanceContractTests(unittest.TestCase):
         self.assertIn("permissions:\n  contents: read", text)
         self.assertIn("persist-credentials: false", text)
         self.assertIn(
-            "uses: memolabs-dev/uni-protocol/adapters/github@7c78bcca315d45ad4ed456082e29ed70b43dbe66",
+            "uses: guillaume-flambard/uni-protocol/adapters/github@7c78bcca315d45ad4ed456082e29ed70b43dbe66",
             text
         )
 
